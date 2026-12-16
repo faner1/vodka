@@ -51,8 +51,15 @@ try {
 
         # The CLI build normally populates target/shader-replace. Skip only
         # absent outputs, never a partial tree or an explicit package path.
+        # VODKA_SKIP_SHIPPED_REPLACE_HASHES=1 keeps the source and compiler-option
+        # pins but skips byte-hash equality with the v0.7.2 release ZIP, which
+        # depends on the exact DXC build bundled in the Windows SDK.
         $compat = @('test', '--locked', '-p', 'larp-gpu', '--test', 'v072_cache_compat')
-        if ($env:VODKA_SHADER_REPLACE_DIR -or (Test-Path -LiteralPath 'target\shader-replace')) {
+        $skipShipped = $env:VODKA_SKIP_SHIPPED_REPLACE_HASHES -eq '1'
+        if ($skipShipped) {
+            Write-Host 'VODKA_SKIP_SHIPPED_REPLACE_HASHES=1. Skipping v0.7.2 shipped replacement byte hashes; source pins still run.'
+            Invoke-Check $cargo ($compat + @('--', '--skip', 'shipped_replacements'))
+        } elseif ($env:VODKA_SHADER_REPLACE_DIR -or (Test-Path -LiteralPath 'target\shader-replace')) {
             Invoke-Check $cargo $compat
         } else {
             Write-Host 'No target/shader-replace directory. Skipping build tree hashes.'
@@ -61,7 +68,7 @@ try {
 
         # Packages exclude retired shaders, so check the staged tree strictly.
         $staged = Join-Path $repo 'dist\vodka-win64\shader-replace'
-        if (-not $env:VODKA_SHADER_REPLACE_DIR -and (Test-Path -LiteralPath $staged)) {
+        if (-not $skipShipped -and -not $env:VODKA_SHADER_REPLACE_DIR -and (Test-Path -LiteralPath $staged)) {
             try {
                 $env:VODKA_SHADER_REPLACE_DIR = $staged
                 Invoke-Check $cargo ($compat + @('--', '--exact', 'shipped_replacements'))
