@@ -28,11 +28,15 @@ include!(concat!(env!("OUT_DIR"), "/shipped_shaders.rs"));
 
 pub(crate) const SHADOW_OD: &str = "nvidia-od/191ecaed66eea3b1.compute.dxil";
 
-// The published v0.7.2 pack is unchanged in v0.7.3. Pin one digest over
-// the sorted release manifest (name, NUL, binary SHA-256), including the
-// guarded variant. Regenerate with bundled_shader_fingerprint when shipping
-// changed replacements. Launcher-only builds never read Cargo's DXC outputs.
-const SHADER_PACK_SHA256: &str = "0fa6e8f72eff21e413135767c7817a0e5c7a4218c5299b8c17e45dd4eca0fbd5";
+// Digest over the sorted release manifest (name, NUL, binary SHA-256),
+// including the guarded variant. The fallback is the official v0.7.2 pack
+// (unchanged through v0.7.6). When the launcher build finds a compiled
+// `target/shader-replace` pack, build.rs overrides it with that pack's digest
+// so source builds using another DXC still accept the shaders they ship.
+const SHADER_PACK_SHA256: &str = match option_env!("VODKA_SHADER_PACK_SHA256") {
+    Some(hash) => hash,
+    None => "0fa6e8f72eff21e413135767c7817a0e5c7a4218c5299b8c17e45dd4eca0fbd5",
+};
 
 fn shader_fingerprint(dir: &Path, names: &[&str]) -> Result<String> {
     shader_fingerprint_with(dir, names, |_| None)
