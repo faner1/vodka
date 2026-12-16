@@ -294,13 +294,36 @@ fn priority_flag_on(value: Option<&std::ffi::OsStr>) -> bool {
         })
 }
 
-/// Whether WDDM residency priority tagging is active (`LARP_RESIDENCY_PRIORITY`, default on).
+/// `LARP_RESIDENCY_PRIORITY`: `auto`/unset enables the tiers only on AMD,
+/// the vendor they were validated on (RX 9070 XT). NVIDIA's WDDM driver
+/// was never tested with HIGH/ELEVATED residency hints on every target,
+/// depth buffer and heap; under frame generation, which needs extra
+/// card memory for generated frames, they can keep the video memory
+/// manager from evicting normally and leave the queue waiting past the
+/// card-wait watchdog. `1`/`on` opts in on any vendor for experiments;
+/// `0`/`off` disables the tiers everywhere.
+fn priority_setting(value: Option<&std::ffi::OsStr>, amd: bool) -> bool {
+    let text = value.and_then(|v| v.to_str()).map(str::trim);
+    match text {
+        None | Some("") => amd,
+        Some(v) if v.eq_ignore_ascii_case("auto") => amd,
+        _ => priority_flag_on(value),
+    }
+}
+
+/// Whether WDDM residency priority tagging is active
+/// (`LARP_RESIDENCY_PRIORITY`; AMD-only default, opt in elsewhere with `=1`).
 #[inline]
 pub(crate) fn priority_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = priority_flag_on(std::env::var_os("LARP_RESIDENCY_PRIORITY").as_deref());
-        tracing::info!(on, "residency: WDDM tiered residency priorities (LARP_RESIDENCY_PRIORITY)");
+        let amd = larp_shader::emit::host_is_amd();
+        let on = priority_setting(std::env::var_os("LARP_RESIDENCY_PRIORITY").as_deref(), amd);
+        tracing::info!(
+            on,
+            amd,
+            "residency: WDDM tiered residency priorities (LARP_RESIDENCY_PRIORITY; AMD-only default, opt in on other vendors with =1)"
+        );
         on
     })
 }
@@ -398,7 +421,7 @@ mod priority_tests {
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-    use super::{Priority, for_texture_flags, priority_counts, priority_flag_on, set_heap, set_resource};
+    use super::{Priority, for_texture_flags, priority_counts, priority_flag_on, priority_setting, set_heap, set_resource};
 
     #[test]
     fn env_flag_defaults_on_and_respects_disable_values() {
@@ -410,6 +433,19 @@ mod priority_tests {
         for off in ["0", "off", "OFF", "false", "FALSE", "no", "NO", " 0 ", "off\r\n", "\tfalse "] {
             assert!(!priority_flag_on(Some(OsStr::new(off))), "{off:?} should disable residency priorities");
         }
+    }
+
+    #[test]
+    fn priority_defaults_to_amd_and_allows_explicit_vendor_opt_in() {
+        assert!(!priority_setting(None, false));
+        assert!(priority_setting(None, true));
+        assert!(!priority_setting(Some(OsStr::new("auto")), false));
+        assert!(priority_setting(Some(OsStr::new("auto")), true));
+        assert!(priority_setting(Some(OsStr::new("1")), false));
+        assert!(priority_setting(Some(OsStr::new("on")), false));
+        assert!(!priority_setting(Some(OsStr::new("0")), true));
+        assert!(!priority_setting(Some(OsStr::new("off")), true));
+        assert!(!priority_setting(Some(OsStr::new(" 0 ")), false));
     }
 
     #[test]
