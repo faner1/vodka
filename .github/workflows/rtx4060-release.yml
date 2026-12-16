@@ -70,6 +70,21 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Use long-form TEMP/TMP paths (runner 8.3 short names)
+        run: |
+          # GitHub-hosted Windows runners expose TEMP/TMP as C:\Users\RUNNER~1\...
+          # dlss::nr::runtime compares the given path with its resolved final path,
+          # so the larp-gpu lib tests fail with NOT_LOCAL on a short-name TEMP.
+          # Point TEMP/TMP at the long profile path for every later step.
+          $short = $env:TEMP
+          $long = Join-Path $env:USERPROFILE 'AppData\Local\Temp'
+          if (-not (Test-Path -LiteralPath $long)) {
+            New-Item -ItemType Directory -Path $long -Force | Out-Null
+          }
+          $lines = "TEMP=$long`nTMP=$long`n"
+          [IO.File]::AppendAllText($env:GITHUB_ENV, $lines, [Text.UTF8Encoding]::new($false))
+          Write-Host "TEMP/TMP: '$short' -> '$long'"
+
       - name: Resolve variant and record baseline
         env:
           REQUESTED_VARIANT: ${{ inputs.variant }}
