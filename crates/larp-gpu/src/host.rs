@@ -957,6 +957,32 @@ pub(crate) fn started() -> u64 {
     STARTED.load(Ordering::Acquire)
 }
 
+/// Fence state for a card-wait timeout report: per host queue the last
+/// value signalled, the value the GPU has completed and the other queue's
+/// fence value it was last told to wait for, plus the device removal reason
+/// when the runtime reports one. Read-only; takes no submission lock, so the
+/// thread stuck in a card wait can print it from the watchdog.
+pub(crate) fn card_wait_state() -> String {
+    use crate::queues::{COMPUTE, GRAPHICS};
+    let Some(host) = host() else { return String::new() };
+    let signalled: [u64; 2] = host.signalled.each_ref().map(|v| v.load(Ordering::Acquire));
+    // SAFETY: plain queries on live device objects.
+    let completed: [u64; 2] = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
+    let (wg, wc) = match host.waited.try_lock() {
+        Ok(w) => (w[GRAPHICS].to_string(), w[COMPUTE].to_string()),
+        Err(_) => ("busy".to_owned(), "busy".to_owned()),
+    };
+    // SAFETY: plain query on the live device.
+    let removed = unsafe { host.device.GetDeviceRemovedReason() }
+        .err()
+        .map_or_else(|| "none".to_owned(), |e| format!("{:#010x}", e.code().0 as u32));
+    format!(
+        "; queues: graphics signalled {} completed {} waiting_on_compute {}, compute signalled {} completed {} waiting_on_graphics {}; device removed reason {}",
+        signalled[GRAPHICS], completed[GRAPHICS], wg,
+        signalled[COMPUTE], completed[COMPUTE], wc, removed
+    )
+}
+
 /// `LARP_NOTE_BUFFERS=1`: whether host objects of 1 MiB or more are
 /// logged as they are made and as they go ([`note_buffer`], [`note_texture`]).
 fn notes_on() -> bool {
