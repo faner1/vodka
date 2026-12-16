@@ -39,3 +39,6 @@ node_modules/
 *.vkt
 *.vkt.*.partial
 /replay-output/
+
+# Fork-specific release target directory
+/target-*/

@@ -1,0 +1,477 @@
+name: RTX 4060 8GB variant build (Quality / Advanced)
+
+# Two long-lived branches share this workflow (this file is identical on both):
+#   RTX4060-8GB-Quality   = upstream v0.7.6 + #3040 GPU-only port
+#   RTX4060-8GB-Advanced  = Quality + #3342 WDDM residency priority
+#
+# Triggers:
+#   - Actions -> Run workflow on either branch (variant derived from the branch name)
+#   - push tag rtx4060-quality-v*   -> build + GitHub Release
+#   - push tag rtx4060-advanced-v*  -> build + GitHub Release
+#
+# Variant selection and feature guards are plain PowerShell inside steps, so
+# artifact names never depend on dynamic expression contexts.
+# Only first-party actions (actions/*) are used.
+
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: "Variant: auto (from branch/tag name), quality, or advanced"
+        required: false
+        default: auto
+        type: choice
+        options:
+          - auto
+          - quality
+          - advanced
+      runtime_pack:
+        description: "Also build a second archive with runtimes fetched by scripts/get-runtimes.ps1"
+        required: false
+        default: false
+        type: boolean
+      release_tag:
+        description: "Optional: also publish a GitHub Release and tag this exact build (e.g. rtx4060-quality-v0.7.6-r1). Prefix must match the built variant."
+        required: false
+        default: ""
+        type: string
+  push:
+    tags:
+      - "rtx4060-quality-v*"
+      - "rtx4060-advanced-v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rtx4060-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Only affects dev/test builds; the release profile pins its own settings.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  VODKA_TARGET_DIR: target-rtx4060-8gb
+  # v0.7.6, the required baseline for both branches.
+  VODKA_BASELINE_COMMIT: 0f331e0875b1fec4acfb663a098a4d4bd7bc0fdc
+
+jobs:
+  build:
+    name: Build portable release (windows-2025)
+    runs-on: windows-2025
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Checkout (full history, no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve variant and record baseline
+        env:
+          REQUESTED_VARIANT: ${{ inputs.variant }}
+          REQUESTED_RELEASE_TAG: ${{ inputs.release_tag }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          git log -1 --format='commit=%H%ndate=%cI%nsubject=%s'
+          Write-Host "repo=${{ github.repository }} ref=$REF name=$REF_NAME sha=${{ github.sha }} requested=$REQUESTED_VARIANT"
+
+          $requested = if ($env:REQUESTED_VARIANT) { $env:REQUESTED_VARIANT.Trim().ToLowerInvariant() } else { 'auto' }
+          if ($requested -notin @('auto', 'quality', 'advanced')) { throw "Invalid variant input '$requested'." }
+
+          $ref = $env:REF
+          $name = $env:REF_NAME
+          $refVariant = $null
+          if ($ref -like 'refs/tags/rtx4060-quality-v*') { $refVariant = 'quality' }
+          elseif ($ref -like 'refs/tags/rtx4060-advanced-v*') { $refVariant = 'advanced' }
+          elseif ($name -eq 'RTX4060-8GB-Quality') { $refVariant = 'quality' }
+          elseif ($name -eq 'RTX4060-8GB-Advanced') { $refVariant = 'advanced' }
+
+          if ($refVariant -and $requested -ne 'auto' -and $requested -ne $refVariant) {
+            throw "Input variant '$requested' does not match ref '$ref' ($refVariant)."
+          }
+          $variant = if ($requested -ne 'auto') { $requested } else { $refVariant }
+          if (-not $variant) {
+            throw "Cannot derive variant from ref '$ref'. Run on RTX4060-8GB-Quality / RTX4060-8GB-Advanced, push a rtx4060-quality-v* / rtx4060-advanced-v* tag, or pass an explicit variant input."
+          }
+          $releaseTag = if ($env:REQUESTED_RELEASE_TAG) { $env:REQUESTED_RELEASE_TAG.Trim() } else { '' }
+          if ($releaseTag) {
+            $tagVariant = $null
+            if ($releaseTag -match '^rtx4060-quality-v') { $tagVariant = 'quality' }
+            elseif ($releaseTag -match '^rtx4060-advanced-v') { $tagVariant = 'advanced' }
+            else { throw "release_tag '$releaseTag' must start with rtx4060-quality-v or rtx4060-advanced-v." }
+            if ($tagVariant -ne $variant) {
+              throw "release_tag '$releaseTag' is for $tagVariant but this run builds $variant."
+            }
+          }
+          "VODKA_VARIANT=$variant" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+          Write-Host "variant=$variant release_tag=$releaseTag"
+
+      - name: Verify feature manifest and v0.7.6 baseline
+        run: |
+          $variant = $env:VODKA_VARIANT
+          $baseCommit = $env:VODKA_BASELINE_COMMIT
+          git cat-file -e "$baseCommit^{commit}" 2>$null
+          if ($LASTEXITCODE -ne 0) { throw "Baseline commit $baseCommit is not in the checkout; use fetch-depth: 0." }
+          git merge-base --is-ancestor $baseCommit HEAD
+          if ($LASTEXITCODE -ne 0) {
+            throw "HEAD does not descend from v0.7.6 ($baseCommit). v0.7.5 or older is not an acceptable development baseline."
+          }
+
+          # Neither branch may change the NVIDIA lighting default path: the three
+          # #3040 subrender commits (505bcc4, 76fd2f0, 5a682a5) are intentionally excluded.
+          $lighting = @(git diff --name-only $baseCommit -- apps/larp/src/subrender.rs)
+          if ($lighting.Count -ne 0) {
+            throw "apps/larp/src/subrender.rs differs from v0.7.6. Branch A/B must not change NVIDIA lighting defaults."
+          }
+
+          function Assert-Contains([string]$Path, [string]$Needle) {
+            if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "Feature guard: file '$Path' is missing ($variant)." }
+            if (-not (Select-String -LiteralPath $Path -SimpleMatch -Pattern $Needle -Quiet)) {
+              throw "Feature guard: expected '$Needle' in '$Path' ($variant)."
+            }
+          }
+
+          function Assert-Absent([string]$Root, [string]$Needle) {
+            $hits = @(Get-ChildItem -LiteralPath $Root -Recurse -File -Filter *.rs |
+              Select-String -SimpleMatch -Pattern $Needle -List)
+            if ($hits.Count -ne 0) {
+              throw "Feature guard: '$Needle' must not be present under '$Root' ($variant); found in $($hits[0].Path)."
+            }
+          }
+
+          $gpu = 'crates\larp-gpu\src'
+
+          # Features kept on both branches (#3040 GPU-only port).
+          Assert-Contains "$gpu\cardmem.rs" 'over_budget_floor'            # tight-card near-band pressure cap
+          Assert-Contains "$gpu\cardmem.rs" 'UPSCALER_ACTIVE_EXTRA'        # dynamic placement reserve
+          Assert-Contains "$gpu\cardmem.rs" 'RESERVE_TIGHT'                # tight-card reserve
+          Assert-Contains "$gpu\cardmem.rs" 'MARGIN_TIGHT'                 # tight-card VRAM margin
+          Assert-Contains "$gpu\cardmem.rs" 'refused_level'                # card-raised levels unwind
+          Assert-Contains "$gpu\texheap.rs" 'const BLOCK_COMPACT: u64 = 16 << 20;'
+          Assert-Contains "$gpu\mips.rs" 'LARP_KEPT_FLOOR_MB'
+          Assert-Contains "$gpu\shadow.rs" 'fn demote_cold('
+          Assert-Contains "$gpu\ownedslab.rs" 'cardmem::may_grow(HEAP)'
+          Assert-Contains "$gpu\allocators.rs" 'pub(crate) fn trim_idle()'
+          Assert-Contains "$gpu\memory.rs" 'pub(crate) fn trim_idle()'
+          Assert-Contains "$gpu\cardmem\placeline.rs" 'demote_cold'
+          Assert-Contains "$gpu\pipeline\manifest.rs" 'LARP_KEPT_FLOOR_MB'
+          Assert-Contains "$gpu\pipeline\manifest.rs" 'LARP_NEAR_THIN_OVER_BUDGET'
+
+          # Neither branch includes #2811's keep-near-textures UI switch.
+          Assert-Absent $gpu 'keep_near_textures'
+          Assert-Absent 'crates\larp-game\src' 'keep_near_textures'
+
+          if ($variant -eq 'quality') {
+            # Quality = v0.7.6 + #3040 GPU port only: no residency-priority experiment.
+            Assert-Absent $gpu 'LARP_RESIDENCY_PRIORITY'
+            Write-Host 'Guard OK: Quality = v0.7.6 + #3040 GPU port; no #2811, no #3342, lighting defaults unchanged.'
+          }
+          else {
+            # Advanced = Quality + #3342 WDDM residency priority.
+            $residency = Join-Path $gpu 'residency.rs'
+            Assert-Contains $residency 'LARP_RESIDENCY_PRIORITY'
+            Assert-Contains $residency 'SetResidencyPriority'
+            Assert-Contains $residency 'Priority::Critical'
+            Assert-Contains "$gpu\pipeline\manifest.rs" 'LARP_RESIDENCY_PRIORITY'
+            Assert-Contains "$gpu\heaps.rs" 'crate::residency::set_heap('
+            Assert-Contains "$gpu\resource.rs" 'crate::residency::set_resource('
+            Write-Host 'Guard OK: Advanced = Quality + #3342 (default on, opt out with LARP_RESIDENCY_PRIORITY=0).'
+          }
+
+      - name: Install Rust toolchain pinned by rust-toolchain.toml
+        run: |
+          rustup show active-toolchain
+          rustc --version --verbose
+          cargo --version
+
+      - name: Cache Cargo registry (not target directories)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'launcher/src-tauri/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install pnpm 11.21.0 (same version as upstream check workflow)
+        run: |
+          npm install --global pnpm@11.21.0
+          pnpm --version
+
+      - name: Locate DXC and report disk space
+        run: |
+          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $dxc = Get-ChildItem -LiteralPath $kits -Directory |
+            Where-Object Name -Match '^\d+\.\d+\.\d+\.\d+$' |
+            Sort-Object { [version]$_.Name } -Descending |
+            ForEach-Object { Join-Path $_.FullName 'x64\dxc.exe' } |
+            Where-Object { Test-Path -LiteralPath $_ } |
+            Select-Object -First 1
+          if (-not $dxc) { throw 'dxc.exe not found under Windows Kits\10\bin' }
+          Write-Host "DXC=$dxc"
+          $drive = Get-PSDrive -Name C
+          Write-Host ("C: free {0:N1} GiB" -f ($drive.Free / 1GB))
+
+      - name: Packaging fixture test (upstream parity)
+        run: .\scripts\tests\build-release.ps1
+
+      - name: Runtime checks (upstream check.ps1 -Scope Runtime)
+        run: .\scripts\check.ps1 -Scope Runtime
+
+      - name: Launcher checks (upstream check.ps1 -Scope Launcher)
+        run: .\scripts\check.ps1 -Scope Launcher
+
+      - name: Build portable release (installer skipped)
+        run: .\scripts\build-release.ps1 -SkipInstaller -TargetDir ".\$env:VODKA_TARGET_DIR"
+
+      - name: Verify package and write build metadata
+        run: |
+          $variant = $env:VODKA_VARIANT
+          $commit = (git rev-parse HEAD).Trim()
+          $dist = Join-Path $PWD 'dist'
+          $portable = Join-Path $dist 'vodka-win64'
+          $expected = @(
+            'vodka.exe', 'vodka-launcher.exe', 'LICENSE', 'README.md', 'CHANGELOG.md',
+            'scripts\get-runtimes.ps1', 'linux\run.sh', 'linux\setup.sh', 'linux\common.sh',
+            'licenses\D3D12MA-LICENSE.txt', 'licenses\D3D12MA-NOTICES.txt',
+            'licenses\VI-Ultrawide-CREDITS.txt'
+          )
+          foreach ($rel in $expected) {
+            if (-not (Test-Path -LiteralPath (Join-Path $portable $rel) -PathType Leaf)) {
+              throw "Portable folder is missing $rel"
+            }
+          }
+          $shaderDir = Join-Path $portable 'shader-replace'
+          $shaders = @(Get-ChildItem -LiteralPath $shaderDir -File -Recurse)
+          if ($shaders.Count -lt 1) { throw 'shader-replace is empty' }
+          $zip = Join-Path $dist 'vodka-win64.zip'
+          if (-not (Test-Path -LiteralPath $zip)) { throw 'dist\vodka-win64.zip is missing' }
+
+          # Same embedded build-ID check build-release.ps1 performs, repeated on
+          # the staged executable that is actually inside the portable folder.
+          $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes((Join-Path $portable 'vodka.exe')))
+          $ids = @([regex]::Matches($text, 'VODKA-BUILD-ID:([0-9a-f]{12}-\d{14});') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+          if ($ids.Count -ne 1 -or -not $ids[0].StartsWith($commit.Substring(0, 12) + '-')) {
+            throw "vodka.exe build ID '$($ids -join ', ')' does not match commit $commit"
+          }
+          $buildId = $ids[0]
+
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sums = Get-Content -Raw -LiteralPath (Join-Path $dist 'SHA256SUMS.txt')
+          if (-not $sums.Contains($hash)) { throw 'SHA256SUMS.txt does not list the built ZIP hash' }
+
+          $featureSet = if ($variant -eq 'quality') {
+            'v0.7.6 + #3040 GPU-only port; NVIDIA lighting defaults unchanged'
+          } else {
+            'Quality + #3342 WDDM residency priority (default on; LARP_RESIDENCY_PRIORITY=0 opts out)'
+          }
+
+          New-Item -ItemType Directory -Path artifacts -Force | Out-Null
+          Copy-Item -LiteralPath $zip -Destination artifacts\
+          Copy-Item -LiteralPath (Join-Path $dist 'SHA256SUMS.txt') -Destination artifacts\
+          $info = @"
+          VODKA RTX 4060 8GB portable build
+          variant: $variant
+          feature_set: $featureSet
+          repository: ${{ github.repository }}
+          ref: ${{ github.ref }}
+          commit: $commit
+          build_id: $buildId
+          runner: windows-2025
+          zip: vodka-win64.zip
+          zip_sha256: $hash
+          shader_files: $($shaders.Count)
+          target_dir: $env:VODKA_TARGET_DIR
+          "@
+          Set-Content -LiteralPath 'artifacts\BUILD-INFO.txt' -Value $info -Encoding ascii
+
+          Write-Host "variant=$variant"
+          Write-Host "build_id=$buildId"
+          Write-Host "zip sha256=$hash"
+          Write-Host "shader files=$($shaders.Count)"
+          Get-ChildItem -LiteralPath $portable -Recurse -File | Sort-Object FullName |
+            ForEach-Object { '{0,10}  {1}' -f $_.Length, $_.FullName.Substring($portable.Length + 1) } | Write-Host
+
+          $summary = @"
+          ### VODKA RTX 4060 8GB portable build — $variant
+          - feature set: $featureSet
+          - commit: ``$commit``
+          - build ID: ``$buildId``
+          - zip SHA256: ``$hash``
+          - shader files: $($shaders.Count)
+          "@
+          [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, $summary + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
+
+      - name: Archive corresponding source (GPL-3.0-or-later)
+        run: |
+          $sha = (git rev-parse HEAD).Trim()
+          $src = "artifacts\vodka-rtx4060-8gb-src-$($sha.Substring(0, 12)).zip"
+          # Complete corresponding source for this exact variant tree (includes this workflow and build scripts).
+          git archive --format=zip "--prefix=vodka-$sha/" -o $src HEAD
+          if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { throw 'Source archive was not created' }
+
+      - name: Optional runtime pack (pinned downloads, separate archive)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.runtime_pack }}
+        run: |
+          $pack = Join-Path $PWD 'artifacts\vodka-win64-with-runtimes'
+          Copy-Item -LiteralPath 'dist\vodka-win64' -Destination $pack -Recurse
+          & '.\scripts\get-runtimes.ps1' -Destination $pack -Components D3D12,DLSS,DLSSRR,Streamline,MFG,FSR,SDL3
+          $out = Join-Path $PWD 'artifacts\vodka-win64-with-runtimes.zip'
+          Compress-Archive -Path (Join-Path $pack '*') -DestinationPath $out -CompressionLevel Optimal
+          $h = (Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash.ToLowerInvariant()
+          Add-Content -LiteralPath 'artifacts\SHA256SUMS.txt' -Value "$h  vodka-win64-with-runtimes.zip"
+
+      - name: Upload portable ZIP, checksums and build info
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-rtx4060-win64
+          path: |
+            artifacts/vodka-win64.zip
+            artifacts/SHA256SUMS.txt
+            artifacts/BUILD-INFO.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload unpacked portable folder
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-rtx4060-win64-portable
+          path: artifacts/vodka-win64/**
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload corresponding source
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-rtx4060-src
+          path: artifacts/vodka-rtx4060-8gb-src-*.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload optional runtime pack
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.runtime_pack }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-rtx4060-win64-with-runtimes
+          path: artifacts/vodka-win64-with-runtimes.zip
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish GitHub Release (Quality / Advanced tags)
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/rtx4060-quality-v') || startsWith(github.ref, 'refs/tags/rtx4060-advanced-v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download portable ZIP, checksums and build info
+        uses: actions/download-artifact@v4
+        with:
+          name: vodka-rtx4060-win64
+          path: release
+
+      - name: Download source archive
+        uses: actions/download-artifact@v4
+        with:
+          name: vodka-rtx4060-src
+          path: release
+
+      - name: Validate release tag against built variant
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_TAG: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          VARIANT_BUILT=$(sed -n 's/^variant: //p' release/BUILD-INFO.txt | tr -d '\r' | head -n 1)
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then TAG="$INPUT_TAG"; else TAG="$REF_TAG"; fi
+          TAG="$(printf '%s' "$TAG" | tr -d '[:space:]')"
+          case "$TAG" in
+            rtx4060-quality-v*) TAG_VARIANT=quality ;;
+            rtx4060-advanced-v*) TAG_VARIANT=advanced ;;
+            *) echo "Release tag '$TAG' must start with rtx4060-quality-v or rtx4060-advanced-v." >&2; exit 1 ;;
+          esac
+          if [ "$TAG_VARIANT" != "$VARIANT_BUILT" ]; then
+            echo "Release tag '$TAG' is for $TAG_VARIANT but the built artifact is $VARIANT_BUILT." >&2
+            exit 1
+          fi
+          {
+            echo "TAG=$TAG"
+            echo "TAG_VARIANT=$TAG_VARIANT"
+          } >> "$GITHUB_ENV"
+          echo "Publishing $TAG for $VARIANT_BUILT at $GITHUB_SHA"
+
+      - name: Ensure tag points at the built commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            type=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '.object.type')
+            sha=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '.object.sha')
+            if [ "$type" = "tag" ]; then
+              sha=$(gh api "repos/$GH_REPO/git/tags/$sha" --jq '.object.sha')
+            fi
+            if [ "$sha" != "$GITHUB_SHA" ]; then
+              echo "Tag $TAG already exists at $sha, but this run built $GITHUB_SHA." >&2
+              exit 1
+            fi
+          else
+            gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" >/dev/null
+            echo "Created tag $TAG at $GITHUB_SHA"
+          fi
+
+      - name: Create or update release with variant notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          case "$TAG" in
+            rtx4060-quality-v*)
+              VARIANT=Quality
+              FEATURES="upstream v0.7.6 + #3040 GPU-only port. Keeps: dynamic VRAM budget, tight VRAM margin, 16 MiB heap blocks, kept-mips limit and 32 MiB floor, demote cold copies, owned-slab growth gate, allocator and memory spare trimming. NVIDIA lighting defaults are unchanged."
+              ;;
+            rtx4060-advanced-v*)
+              VARIANT=Advanced
+              FEATURES="RTX4060-8GB-Quality + #3342 tiered WDDM residency priorities (default on; opt out with LARP_RESIDENCY_PRIORITY=0). Keeps the Quality feature set; NVIDIA lighting defaults are unchanged."
+              ;;
+            *)
+              echo "Unexpected tag $TAG" >&2
+              exit 1
+              ;;
+          esac
+          cat > notes.md <<EOF
+          VODKA RTX 4060 8GB **${VARIANT}** portable build, built on GitHub Actions (windows-2025).
+
+          - Source commit: \`${{ github.sha }}\`
+          - Feature set: ${FEATURES}
+          - License: GPL-3.0-or-later. The complete corresponding source for this binary is attached as \`vodka-rtx4060-8gb-src-*.zip\` and is also available at this tag in the repository.
+          - No game files, game assets or proprietary SDK binaries are included. Install runtimes locally with \`scripts/get-runtimes.ps1\` (or the launcher's Get Runtimes page); for DLSS 3x FG use \`D3D12,DLSS,DLSSRR,Streamline,MFG,SDL3\`.
+          - Verify \`vodka-win64.zip\` against \`SHA256SUMS.txt\` before use.
+          - Launcher Check updates points at the upstream repository; do not use it on fork builds unless the updater patch is applied.
+          EOF
+          TITLE="VODKA RTX 4060 8GB ${VARIANT} $TAG"
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" release/* --repo "$GH_REPO" --clobber
+            gh release edit "$TAG" --repo "$GH_REPO" --title "$TITLE" --notes-file notes.md
+          else
+            gh release create "$TAG" release/* --repo "$GH_REPO" --title "$TITLE" --notes-file notes.md
+          fi
+          echo "Release $TAG updated: $TITLE"
