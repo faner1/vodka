@@ -982,6 +982,40 @@ pub(crate) fn started() -> u64 {
     STARTED.load(Ordering::Acquire)
 }
 
+/// Fence and device state for a card-wait timeout report: per host queue the
+/// last value signalled, the value the GPU completed and the other queue's
+/// fence value it was last told to wait for, plus the device removal reason.
+/// Read-only, and the wait lock is only tried (never taken), so the watchdog
+/// can print it while a card wait is stuck.
+pub(crate) fn card_wait_state() -> String {
+    use crate::queues::{COMPUTE, GRAPHICS};
+    let Some(host) = host() else { return String::new() };
+    let signalled: [u64; 2] = host.signalled.each_ref().map(|v| v.load(Ordering::Acquire));
+    // SAFETY: plain queries on live device objects. A removed device makes
+    // GetCompletedValue return UINT64_MAX; label it instead of printing the sentinel.
+    let completed: [String; 2] = host.fences.each_ref().map(|f| {
+        let value = unsafe { f.GetCompletedValue() };
+        if value == u64::MAX { "UINT64_MAX".to_owned() } else { value.to_string() }
+    });
+    let (wg, wc) = match host.waited.try_lock() {
+        Ok(waited) => (waited[GRAPHICS].to_string(), waited[COMPUTE].to_string()),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+            let waited = poisoned.into_inner();
+            (waited[GRAPHICS].to_string(), waited[COMPUTE].to_string())
+        }
+        Err(_) => ("unavailable".to_owned(), "unavailable".to_owned()),
+    };
+    // SAFETY: plain query on the live device. S_OK -> none, error -> hex HRESULT.
+    let removed = unsafe { host.device.GetDeviceRemovedReason() }
+        .err()
+        .map_or_else(|| "none".to_owned(), |e| format!("{:#010x}", e.code().0 as u32));
+    format!(
+        "; queues: graphics signalled {} completed {} waiting_on_compute {}, compute signalled {} completed {} waiting_on_graphics {}; device removed reason {}",
+        signalled[GRAPHICS], completed[GRAPHICS], wg,
+        signalled[COMPUTE], completed[COMPUTE], wc, removed
+    )
+}
+
 /// `LARP_NOTE_BUFFERS=1`: whether host objects of 1 MiB or more are
 /// logged as they are made and as they go ([`note_buffer`], [`note_texture`]).
 fn notes_on() -> bool {

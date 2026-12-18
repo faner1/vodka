@@ -72,10 +72,11 @@ pub(super) fn wait(event: HANDLE, what: &str, on_slow: impl FnOnce()) {
         let elapsed = start.elapsed();
         if bound.is_some_and(|bound| elapsed >= bound) {
             let context = format!(
-                "card wait for {what} exceeded LARP_CARD_WAIT_BOUND_S after {} s, submissions started {}, finished {}",
+                "card wait for {what} exceeded LARP_CARD_WAIT_BOUND_S after {} s, submissions started {}, finished {}{}",
                 elapsed.as_secs(),
                 super::started(),
                 super::finished(),
+                super::card_wait_state(),
             );
             crate::stall::say(&context);
             super::fail(format_args!("{context}"));
