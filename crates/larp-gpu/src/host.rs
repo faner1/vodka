@@ -2241,6 +2241,149 @@ fn hitch_threshold_us() -> u64 {
     })
 }
 
+/// Per-stage timings of submission preparation (`LARP_HOST_PREP_TRACE=1`).
+///
+/// Off unless the variable is `1`/`on`/`true`/`yes`: one cached read per
+/// timed site while off. On, the submitting thread accumulates the stage
+/// times of its `Host::submit` calls and logs one summary per interval
+/// (`LARP_HOST_PREP_TRACE_MS`, default 5000): wall times on the submitting
+/// thread between `started` and `prepared`, not a GPU timing. Added to find
+/// where a `prep_ms` hitch spends its time before changing any stage.
+mod prep_trace {
+    use std::cell::RefCell;
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    /// Stage names, in the order of the constants below.
+    pub(super) const NAMES: [&str; 12] = [
+        "run_deferred",
+        "prelude_fills",
+        "fold_barriers",
+        "take_open_uses",
+        "lock_event",
+        "copyback",
+        "batch_flush",
+        "snapshots",
+        "pieces_send",
+        "heap_send",
+        "card_before",
+        "finish_pending_close",
+    ];
+    pub(super) const RUN_DEFERRED: usize = 0;
+    pub(super) const PRELUDE_FILLS: usize = 1;
+    pub(super) const FOLD_BARRIERS: usize = 2;
+    pub(super) const TAKE_OPEN_USES: usize = 3;
+    pub(super) const LOCK_EVENT: usize = 4;
+    pub(super) const COPYBACK: usize = 5;
+    pub(super) const BATCH_FLUSH: usize = 6;
+    pub(super) const SNAPSHOTS: usize = 7;
+    pub(super) const PIECES_SEND: usize = 8;
+    pub(super) const HEAP_SEND: usize = 9;
+    pub(super) const CARD_BEFORE: usize = 10;
+    pub(super) const FINISH_PENDING_CLOSE: usize = 11;
+
+    #[inline]
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            matches!(
+                std::env::var("LARP_HOST_PREP_TRACE").ok().as_deref().map(str::trim),
+                Some("1" | "on" | "true" | "yes" | "ON" | "TRUE" | "YES" | "On" | "True" | "Yes")
+            )
+        })
+    }
+
+    fn interval() -> Duration {
+        static MS: OnceLock<u64> = OnceLock::new();
+        Duration::from_millis(*MS.get_or_init(|| {
+            std::env::var("LARP_HOST_PREP_TRACE_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&ms| ms > 0)
+                .unwrap_or(5000)
+        }))
+    }
+
+    #[derive(Default)]
+    struct Acc {
+        /// This submission's stage times (ns), cleared after each submission.
+        stages: [u64; NAMES.len()],
+        subs: u64,
+        total: u64,
+        worst: u64,
+        /// The slowest submission's per-stage times (ns) in the interval.
+        worst_stages: [u64; NAMES.len()],
+        since: Option<Instant>,
+    }
+
+    thread_local! {
+        static ACC: RefCell<Acc> = RefCell::new(Acc::default());
+    }
+
+    /// Starts a stage's clock; `None` when the trace is off.
+    #[inline]
+    pub(super) fn start() -> Option<Instant> {
+        on().then(Instant::now)
+    }
+
+    /// Adds `since` to `stage`'s time in this submission.
+    #[inline]
+    pub(super) fn add(stage: usize, since: Option<Instant>) {
+        let Some(since) = since else { return };
+        let ns = since.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        ACC.with(|a| {
+            let mut a = a.borrow_mut();
+            a.stages[stage] = a.stages[stage].saturating_add(ns);
+        });
+    }
+
+    /// Ends one submission's preparation (`since` is its `started`). Logs a
+    /// summary once the interval has passed and starts a new interval.
+    pub(super) fn submission(since: Instant) {
+        if !on() {
+            return;
+        }
+        let total = since.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        ACC.with(|a| {
+            let mut a = a.borrow_mut();
+            let now = Instant::now();
+            let started = *a.since.get_or_insert(now);
+            a.subs += 1;
+            a.total = a.total.saturating_add(total);
+            if total > a.worst {
+                a.worst = total;
+                a.worst_stages = a.stages;
+            }
+            if now.duration_since(started) >= interval() {
+                let ms = |ns: u64| ns as f64 / 1e6;
+                let avg: Vec<String> = NAMES
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| format!("{name}={:.2}", ms(a.stages[i] / a.subs.max(1))))
+                    .collect();
+                let worst: Vec<String> = NAMES
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| a.worst_stages[i] > 0)
+                    .map(|(i, name)| format!("{name}={:.2}", ms(a.worst_stages[i])))
+                    .collect();
+                tracing::info!(
+                    submissions = a.subs,
+                    avg_prep_ms = format_args!("{:.2}", ms(a.total / a.subs.max(1))),
+                    worst_prep_ms = format_args!("{:.2}", ms(a.worst)),
+                    avg_stages_ms = avg.join(" "),
+                    worst_stages_ms = worst.join(" "),
+                    "host prep trace: submission preparation on the submitting thread (LARP_HOST_PREP_TRACE=1; ms per submission)"
+                );
+                let since = Some(now);
+                *a = Acc { since, ..Acc::default() };
+            } else {
+                a.stages = [0; NAMES.len()];
+            }
+        });
+    }
+}
+
 /// Called first by each of the layer's frame threads: the relay, its
 /// helper and the lander, the memory value watcher, the shadow refresh
 /// workers, the texture thread, the frame pacer. The layer's other
@@ -13941,7 +14084,9 @@ impl Host {
             if !unique && matches!(*list.close_state(), closing::State::Closing(_)) {
                 list.finish_pending_close();
             }
+            let trace = prep_trace::start();
             list.run_deferred(&mut batch, has_plans);
+            prep_trace::add(prep_trace::RUN_DEFERRED, trace);
             sendprep::prepared();
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             #[cfg(feature = "diagnostics")]
@@ -13950,9 +14095,12 @@ impl Host {
             }
             let repeat = list.repeat();
             let repeat_sync = repeat.again && repeat.syncs;
+            let trace = prep_trace::start();
             queue_prelude(&mut prelude, repeat_sync, list.prelude_fills(&mut noted));
+            prep_trace::add(prep_trace::PRELUDE_FILLS, trace);
             let released = list.released();
             let write_mark = late && list.ends_at_write();
+            let trace = prep_trace::start();
             let folded = list.fold_barriers(fold_barriers && !released, unique, || {
                 can_fold_here(title_tail.is_some(), !prelude.is_empty(), write_mark, || {
                     let next = runs.get(i + 1)?;
@@ -13962,6 +14110,7 @@ impl Host {
                     Some((next.gpu_work.load(Ordering::Relaxed), next.repeat(), next.has_dirty(DIRTY_CARD_FILLS)))
                 })
             });
+            prep_trace::add(prep_trace::FOLD_BARRIERS, trace);
             let send_title_list = !released && folded.is_none() && (own || list.has_gpu_work());
             if let Some(batches) = folded {
                 list.layouts_submitted();
@@ -14023,10 +14172,14 @@ impl Host {
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
         if !own {
+            let trace = prep_trace::start();
             crate::copyback::behind(self, runs, this_submission, &mut noted.moves, &mut tail);
+            prep_trace::add(prep_trace::COPYBACK, trace);
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
+        let trace = prep_trace::start();
         batch.flush();
+        prep_trace::add(prep_trace::BATCH_FLUSH, trace);
         let card_copies = std::mem::take(&mut batch.card_copies);
         SUBMIT_BATCH.set(batch);
         crate::submitzones::to(crate::submitzones::Place::Snapshots);
@@ -14036,9 +14189,11 @@ impl Host {
         // (`crate::shadow::take_snapshots`): the refreshes are done, the
         // lists have not gone to the card.
         {
+            let trace = prep_trace::start();
             #[cfg(feature = "diagnostics")]
             let snapshots = std::time::Instant::now();
             crate::shadow::take_snapshots();
+            prep_trace::add(prep_trace::SNAPSHOTS, trace);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::SnapshotUs, snapshots.elapsed().as_micros() as u64);
         }
@@ -14091,12 +14246,16 @@ impl Host {
                 // barriers, in the order of submission.
                 #[cfg(feature = "diagnostics")]
                 crate::barriers::submitted(l);
+                let trace = prep_trace::start();
                 let used = l.take_open_uses();
+                prep_trace::add(prep_trace::TAKE_OPEN_USES, trace);
                 for object in used.iter().filter(|o| o.in_class()) {
                     if !sent_objects.insert(std::sync::Arc::as_ptr(object) as usize) {
                         continue;
                     }
+                    let trace = prep_trace::start();
                     crate::bufobj::lock_event(object);
+                    prep_trace::add(prep_trace::LOCK_EVENT, trace);
                     if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
                         crate::bufobj::sent_at_submission(object.len as u64);
                     }
@@ -14116,7 +14275,9 @@ impl Host {
         if crate::ownedslab::zeros_waiting() {
             self.flush_slab_zeros(this_submission, &mut copy_batch);
         }
+        let trace = prep_trace::start();
         self.pieces_send(this_submission, &mut copy_batch);
+        prep_trace::add(prep_trace::PIECES_SEND, trace);
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
@@ -14126,7 +14287,9 @@ impl Host {
         // Drain all fed-heap writes pending at the end of preparation. The
         // submission's lists run behind both the scatter and copy queues.
         if crate::heapfeed::queued() {
+            let trace = prep_trace::start();
             self.heap_send(&mut submitted, this_submission, prelude_sends.as_mut(), &mut copy_batch, HeapDrain::Final);
+            prep_trace::add(prep_trace::HEAP_SEND, trace);
         }
         copy_batch.flush(self, this_submission);
         // `LARP_HEAP_DIRECT` / `LARP_OBJECT_DIRECT`: past the last take of
@@ -14150,7 +14313,9 @@ impl Host {
         let back = declared_writes(runs, &copies.writes);
         copies.reset();
         SUBMIT_COPIES.set(copies);
+        let trace = prep_trace::start();
         let card = self.card_before(&mut submitted, &back, card_copies, flown, tail.as_ref(), prelude_sends.as_mut());
+        prep_trace::add(prep_trace::CARD_BEFORE, trace);
         if let Some(tail) = tail {
             tail.close(this_submission, &mut lists);
         }
@@ -14165,10 +14330,13 @@ impl Host {
             false
         };
         // Steal from the back while the closer drains the front.
+        let trace = prep_trace::start();
         for list in runs.iter().rev() {
             list.finish_pending_close();
         }
+        prep_trace::add(prep_trace::FINISH_PENDING_CLOSE, trace);
         let prepared = std::time::Instant::now();
+        prep_trace::submission(started);
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
@@ -17155,6 +17323,7 @@ impl Batch {
             std::sync::Arc::as_ptr(&moved.shadow) as usize
         })
     }
+
 
     /// Brings what was gathered for a copy up to date, timed.
     fn update<const PARALLEL: bool>(gathered: Gathered, bytes: &AtomicU64) {
