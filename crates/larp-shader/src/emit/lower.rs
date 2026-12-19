@@ -3252,11 +3252,17 @@ pub fn set_host_nvidia(on: bool) {
 
 /// Whether the host GPU is NVIDIA's ([`set_host_nvidia`]).
 pub fn host_nvidia() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HOST_NVIDIA.get() {
+        return on;
+    }
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(test)]
 thread_local! {
+    /// For tests on this thread: what [`host_nvidia`] answers.
+    pub(super) static TEST_HOST_NVIDIA: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// For tests on this thread: whether user-data rows add the host's zero
     /// ([`user_zero_wanted`]), whatever the host and the stage.
     pub(super) static TEST_USER_ZERO: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -3265,7 +3271,7 @@ thread_local! {
 /// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
 /// stages of a graphics pipeline (`super::shader::USER_ZERO`, LarpCity #2811); compute programs
 /// and other GPUs read their rows as before.
-fn user_zero_wanted(stage: HwStage) -> bool {
+pub(super) fn user_zero_wanted(stage: HwStage) -> bool {
     #[cfg(test)]
     if let Some(wanted) = TEST_USER_ZERO.get() {
         return wanted;
@@ -20962,6 +20968,35 @@ mod s_buffer_load_tests {
                 .iter()
                 .all(|l| l.has_view_shift_guard && l.has_umin_clamp)
         );
+    }
+
+    #[test]
+    fn the_quad_mask_row_is_unknown_to_the_driver_where_the_host_zero_is_wanted() {
+        // A container whose one part, `OSG1`, writes SV_Position (float4) at row 0.
+        let mut part: Vec<u8> = [1u32, 8, 0, 40, 0, 1, 3, 0, 0xf, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        part.extend(b"SV_Position\0");
+        let mut first = b"DXBC".to_vec();
+        first.extend([0; 16]);
+        for v in [1, 44 + part.len() as u32, 1, 36] {
+            first.extend(v.to_le_bytes());
+        }
+        first.extend(b"OSG1");
+        first.extend((part.len() as u32).to_le_bytes());
+        first.extend(part);
+        let was = super::TEST_HOST_NVIDIA.replace(Some(false));
+        let plain = crate::emit::quad_mask_ps(&first).unwrap();
+        super::TEST_HOST_NVIDIA.set(Some(true));
+        let zeroed = crate::emit::quad_mask_ps(&first).unwrap();
+        super::TEST_HOST_NVIDIA.set(was);
+        assert_eq!(inspect_loads(&plain.dxil).rows, [Some(0)]);
+        assert_eq!(inspect_loads(&zeroed.dxil).rows, [Some(0), None]);
+        let dwords = |h: &crate::emit::HostShader| h.user_data.iter().map(|u| (u.index, u.root)).collect::<Vec<_>>();
+        let (mask, zero) = (RootType::Other(super::super::shader::USER_QUAD_MASK), RootType::Other(super::super::shader::USER_ZERO));
+        assert_eq!(dwords(&plain), [(0, mask)]);
+        assert_eq!(dwords(&zeroed), [(0, mask), (1, zero)]);
+        if let Ok(mut v) = super::super::validator::Validator::load(super::super::validator::Validator::default_path().as_deref()) {
+            v.validate(&mut zeroed.dxil.clone()).expect("DXIL validation failed");
+        }
     }
 
     #[test]
