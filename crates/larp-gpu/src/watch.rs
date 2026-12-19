@@ -747,6 +747,54 @@ pub(crate) fn wrote(at: usize, len: usize) {
     journal_record_range(at / PAGE, end.div_ceil(PAGE), now);
 }
 
+/// Records a batch of `(at, len)` CPU writes, coalescing overlapping/adjacent
+/// page ranges first to reduce `lock_write_watch` + `AHEAD.write()` churn.
+/// Ported from VODKA PR #1675 (30f5c11), for this tree's [`PAGE`] (64 KiB).
+pub(crate) fn wrote_batch(ranges: &mut Vec<(usize, usize)>) {
+    if ranges.is_empty() {
+        return;
+    }
+    if !kept() {
+        ranges.clear();
+        return;
+    }
+    if ranges.len() == 1 {
+        let (at, len) = ranges.pop().unwrap();
+        wrote(at, len);
+        return;
+    }
+    let merged = coalesce_page_ranges(ranges);
+    for &(start, end) in &ranges[..merged] {
+        wrote(start, end - start);
+    }
+    ranges.clear();
+}
+
+/// Turns `(at, len)` byte ranges into merged page-aligned `[start, end)`
+/// byte ranges at the front of `ranges`, returning how many there are.
+fn coalesce_page_ranges(ranges: &mut Vec<(usize, usize)>) -> usize {
+    for entry in ranges.iter_mut() {
+        let start = (entry.0 / PAGE) * PAGE;
+        let end = entry.0.saturating_add(entry.1).div_ceil(PAGE).saturating_mul(PAGE);
+        *entry = (start, end);
+    }
+    ranges.sort_unstable_by_key(|&(start, _)| start);
+    let mut merged = 0usize;
+    for i in 0..ranges.len() {
+        let (start, end) = ranges[i];
+        if start >= end {
+            continue;
+        }
+        if merged > 0 && start <= ranges[merged - 1].1 {
+            ranges[merged - 1].1 = ranges[merged - 1].1.max(end);
+        } else {
+            ranges[merged] = (start, end);
+            merged += 1;
+        }
+    }
+    merged
+}
+
 /// One kernel asking for `pieces` (page ranges in order); by halves if it
 /// fails, as a run across two reservations or into memory that is not
 /// write-watched does. A piece alone is left to [`writes`].
@@ -3518,6 +3566,21 @@ mod watch_tests {
         assert!(bits.contains(&0));
         bits.clear_range(0, PAGE_LIMIT);
         assert!(bits.is_empty());
+    }
+
+    #[test]
+    fn coalesce_page_ranges_merges_overlapping_and_adjacent_pages() {
+        // `watch::wrote_batch` (VODKA PR #1675, 30f5c11) with this tree's 64 KiB pages.
+        let p = PAGE;
+        let mut ranges = vec![(p + 10, 5), (2 * p - 4, 12), (5 * p, 2), (6 * p - 8, 16), (0, 0), (3 * p, p)];
+        let n = coalesce_page_ranges(&mut ranges);
+        assert_eq!(&ranges[..n], &[(p, 4 * p), (5 * p, 7 * p)]);
+        // One range is aligned to whole pages; an empty list stays empty.
+        let mut single = vec![(p + 1, 2)];
+        assert_eq!(coalesce_page_ranges(&mut single), 1);
+        assert_eq!(&single[..1], &[(p, 2 * p)]);
+        let mut none: Vec<(usize, usize)> = Vec::new();
+        assert_eq!(coalesce_page_ranges(&mut none), 0);
     }
 
     #[test]

@@ -17037,8 +17037,9 @@ impl HostList {
                     #[cfg(feature = "diagnostics")]
                     crate::safecopy::count_step(made, read.how(), len);
                     drop(read);
-                    // With the submission's one asking: the journal learns it.
-                    crate::watch::wrote(dst, len);
+                    // With the submission's one asking: the journal learns it
+                    // (coalesced with the copy's neighbours before the next flush).
+                    batch.note_wrote(dst, len);
                 }
                 &Step::Fill(dst, src, len, made) => {
                     #[cfg(feature = "diagnostics")]
@@ -17240,6 +17241,10 @@ struct Batch {
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
     index: FastMap<usize, usize>,
+    /// Deferred `watch::wrote` ranges from `Step::Copy` steps, coalesced into
+    /// one journal record per page run before the next refresh (VODKA PR
+    /// #1675, 30f5c11).
+    wrote: Vec<(usize, usize)>,
 }
 
 /// What a batch has gathered for one copy.
@@ -17319,11 +17324,26 @@ impl Batch {
 
     /// Remove only this copy's pending refresh, repairing the moved index.
     fn take_pending(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> Option<Gathered> {
+        self.flush_wrote();
         take_indexed(&mut self.refreshes, &mut self.index, std::sync::Arc::as_ptr(shadow) as usize, |moved| {
             std::sync::Arc::as_ptr(&moved.shadow) as usize
         })
     }
 
+    /// Defers a `watch::wrote` note for the journal to [`Batch::flush_wrote`].
+    fn note_wrote(&mut self, at: usize, len: usize) {
+        if len > 0 {
+            self.wrote.push((at, len));
+        }
+    }
+
+    /// Records the deferred write notes: overlapping or adjacent pages merge
+    /// into one `watch::wrote` call (VODKA PR #1675, 30f5c11).
+    fn flush_wrote(&mut self) {
+        if !self.wrote.is_empty() {
+            crate::watch::wrote_batch(&mut self.wrote);
+        }
+    }
 
     /// Brings what was gathered for a copy up to date, timed.
     fn update<const PARALLEL: bool>(gathered: Gathered, bytes: &AtomicU64) {
@@ -17382,6 +17402,7 @@ impl Batch {
     }
 
     fn flush(&mut self) {
+        self.flush_wrote();
         let _zone = larp_tracy::zone!("flush: refreshes");
         self.index.reuse();
         let _phase = crate::vmcalls::enter(if self.refreshes.len() >= WIDE_FROM {
