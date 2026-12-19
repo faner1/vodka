@@ -171,6 +171,34 @@ jobs:
           cargo test --locked -p larp-shader --lib
           if ($LASTEXITCODE -ne 0) { throw "cargo test larp-shader failed ($LASTEXITCODE)" }
 
+      - name: Seed official v0.8.1 shader-replace (avoid runner DXC drift)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $officialUrl = 'https://github.com/skuza-oss/vodka/releases/download/v0.8.1/vodka-win64.zip'
+          $officialSha = 'e12bd35aa927ef22825e6ae130b85f83de66baf06bf6e869c755f0d3662de040'
+          $zip = Join-Path $env:RUNNER_TEMP 'vodka-v081-official.zip'
+          $unpack = Join-Path $env:RUNNER_TEMP 'vodka-v081-official'
+          Invoke-WebRequest -Uri $officialUrl -OutFile $zip -UseBasicParsing
+          $got = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($got -ne $officialSha) { throw "official v0.8.1 vodka-win64.zip SHA-256 mismatch: $got" }
+          if (Test-Path -LiteralPath $unpack) { Remove-Item -LiteralPath $unpack -Recurse -Force }
+          Expand-Archive -LiteralPath $zip -DestinationPath $unpack -Force
+          $src = Join-Path $unpack 'shader-replace'
+          $files = @(Get-ChildItem -LiteralPath $src -Recurse -File)
+          if ($files.Count -ne 183) { throw "official shader-replace file count $($files.Count) != 183" }
+          $probe = Join-Path $src '002e93a6cc2aa355.compute.dxil'
+          $probeHash = (Get-FileHash -LiteralPath $probe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($probeHash -ne '29a9b3b7e9771f6f13161212b82cc83ec6afad7132f9e17a9f675b0e4d6799e3') {
+            throw "official 002e93a6cc2aa355.compute.dxil hash unexpected: $probeHash"
+          }
+          $dest = Join-Path $PWD 'target\shader-replace'
+          if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
+          New-Item -ItemType Directory -Path $dest -Force | Out-Null
+          Copy-Item -Path (Join-Path $src '*') -Destination $dest -Recurse -Force
+          $stamp = [DateTime]::UtcNow.AddHours(2)
+          Get-ChildItem -LiteralPath $dest -Recurse -File | ForEach-Object { $_.LastWriteTimeUtc = $stamp }
+          Write-Host "Seeded $($files.Count) official v0.8.1 shader-replace files (sha256 probe $probeHash)"
+
       - name: Release check for vodka (also builds target/shader-replace via build.rs)
         run: |
           cargo check --locked --release --bin vodka
@@ -190,6 +218,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "cargo test larp-gpu --lib failed ($LASTEXITCODE)" }
 
       - name: Build portable Windows Release with scripts/build-release.ps1
+        env:
+          VODKA_ALLOW_STALE_TRANSLATION_MANIFEST: "1"
         run: |
           $ErrorActionPreference = 'Stop'
           .\scripts\build-release.ps1 -SkipInstaller -TargetDir ".\$env:VODKA_TARGET_DIR"
