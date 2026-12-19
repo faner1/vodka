@@ -1,4 +1,4 @@
-name: VODKA v0.8.1 RTX 4060 candidate (A with #1675 / B no #1675)
+name: "VODKA v0.8.1 RTX 4060 candidate (A with #1675 / B no #1675)"
 
 # Builds the two RTX 4060 Laptop 8 GB candidate branches on a Windows runner:
 #   exp/v081-4060-A-with1675  -> artifact vodka-v081-rtx4060-A-with1675
@@ -51,6 +51,28 @@ jobs:
           ref: ${{ inputs.source_ref || github.ref }}
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Normalize tracked checkout files to LF (match official shader metadata hashes)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # actions/checkout on windows-latest defaults to core.autocrlf=true, which rewrites
+          # shaders/replace/*.interface and *.views to CRLF. The seeded official v0.8.1
+          # shader-replace files are LF, and build-release.ps1 compares their hashes.
+          git config --local core.autocrlf false
+          if ($LASTEXITCODE -ne 0) { throw 'git config core.autocrlf failed' }
+          git ls-files | ForEach-Object {
+            if (Test-Path -LiteralPath $_ -PathType Leaf) { Remove-Item -LiteralPath $_ -Force }
+          }
+          git checkout -- .
+          if ($LASTEXITCODE -ne 0) { throw 'git checkout after LF normalization failed' }
+          $dirty = @(git status --porcelain)
+          if ($dirty.Count -ne 0) { throw "Checkout is not clean after LF normalization: $($dirty -join '; ')" }
+          $meta = 'shaders\replace\002e93a6cc2aa355.compute.interface'
+          $hash = (Get-FileHash -LiteralPath $meta -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne '6966a9bf74af8a97bd952c3130005f3454dd7bbd10531dcb146c7825ef1fa9b4') {
+            throw "Expected LF hash for $meta, got $hash"
+          }
+          Write-Host "Tracked files normalized to LF; metadata probe SHA-256=$hash"
 
       - name: Validate branch, HEAD SHA, baseline and source invariants
         run: |
